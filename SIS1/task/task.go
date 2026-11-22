@@ -7,8 +7,10 @@ import (
 
 const (
 	StatusPending    = "Pending"
+	StatusQueued     = "Queued"
 	StatusProcessing = "Processing"
 	StatusCompleted  = "Completed"
+	StatusFailed     = "Failed"
 )
 
 type Result struct {
@@ -22,6 +24,7 @@ type Task struct {
 	Input  string
 	Status string
 	Result Result
+	Error  string
 }
 
 func (t Task) Validate() error {
@@ -31,15 +34,13 @@ func (t Task) Validate() error {
 	return nil
 }
 
-// pointer receiver here cause we need to actually change the status field on the struct
 func (t *Task) UpdateStatus(newStatus string) error {
-	if t.Status == StatusPending && newStatus == StatusProcessing {
-		t.Status = newStatus
-		return nil
+	valid := (t.Status == StatusPending && (newStatus == StatusQueued || newStatus == StatusProcessing)) ||
+		(t.Status == StatusQueued && newStatus == StatusProcessing) ||
+		(t.Status == StatusProcessing && (newStatus == StatusCompleted || newStatus == StatusFailed))
+	if !valid {
+		return errors.New("invalid status transition from " + t.Status + " to " + newStatus)
 	}
-	if t.Status == StatusProcessing && newStatus == StatusCompleted {
-		t.Status = newStatus
-		return nil
-	}
-	return errors.New("invalid status transition from " + t.Status + " to " + newStatus)
+	t.Status = newStatus
+	return nil
 }

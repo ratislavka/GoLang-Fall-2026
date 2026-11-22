@@ -6,26 +6,34 @@ import (
 )
 
 func main() {
-	processor := task.TextProcessor{}
-	manager := task.NewManager(processor)
-
-	t1, err := manager.CreateTask("Hello Go world")
-	if err != nil {
-		fmt.Println("Error creating task:", err)
+	manager := task.NewManager(task.TextProcessor{})
+	if err := manager.Start(2, 3); err != nil {
+		fmt.Println("Error starting workers:", err)
 		return
 	}
-	fmt.Printf("Created Task #%d | Status: %s\n", t1.ID, t1.Status)
+	defer manager.Stop()
 
-	processed, err := manager.ProcessTask(t1.ID)
-	if err != nil {
-		fmt.Println("Error processing task:", err)
-		return
+	inputs := []string{"Hello Go world", "Go uses goroutines", "Workers process different tasks"}
+	var ids []int
+
+	for _, input := range inputs {
+		t, err := manager.CreateTask(input)
+		if err != nil {
+			fmt.Println("Error creating task:", err)
+			return
+		}
+		if err := manager.SubmitTask(t.ID); err != nil {
+			fmt.Println("Error submitting task:", err)
+			return
+		}
+		ids = append(ids, t.ID)
+		fmt.Printf("Submitted Task #%d\n", t.ID)
 	}
 
-	fmt.Printf("Processed Task #%d | Status: %s\n", processed.ID, processed.Status)
-	fmt.Printf("Result -> Words: %d, Chars: %d, Vowels: %d\n",
-		processed.Result.WordCount,
-		processed.Result.CharCount,
-		processed.Result.VowelCount,
-	)
+	manager.Stop() // Wait for all submitted tasks to finish.
+	for _, id := range ids {
+		t, _ := manager.GetTask(id)
+		fmt.Printf("Task #%d | %s | Words: %d, Chars: %d, Vowels: %d\n",
+			t.ID, t.Status, t.Result.WordCount, t.Result.CharCount, t.Result.VowelCount)
+	}
 }
