@@ -2,38 +2,59 @@ package main
 
 import (
 	"SIS1/task"
-	"fmt"
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 )
 
 func main() {
 	manager := task.NewManager(task.TextProcessor{})
 	if err := manager.Start(2, 3); err != nil {
-		fmt.Println("Error starting workers:", err)
+		log.Print(err)
 		return
 	}
-	defer manager.Stop()
-
-	inputs := []string{"Hello Go world", "Go uses goroutines", "Workers process different tasks"}
-	var ids []int
-
-	for _, input := range inputs {
-		t, err := manager.CreateTask(input)
-		if err != nil {
-			fmt.Println("Error creating task:", err)
-			return
+	server := &http.Server{
+		Addr:         ":8080",
+		Handler:      newHandler(manager),
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 5 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	serverErrors := make(chan error, 1)
+	go func() {
+		log.Println("Server listening on http://localhost:8080")
+		serverErrors <- server.ListenAndServe()
+	}()
+	select {
+	case <-ctx.Done():
+		log.Println("Shutting down")
+	case err := <-serverErrors:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Println("Server error:", err)
 		}
-		if err := manager.SubmitTask(t.ID); err != nil {
-			fmt.Println("Error submitting task:", err)
-			return
-		}
-		ids = append(ids, t.ID)
-		fmt.Printf("Submitted Task #%d\n", t.ID)
 	}
 
-	manager.Stop() // Wait for all submitted tasks to finish.
-	for _, id := range ids {
-		t, _ := manager.GetTask(id)
-		fmt.Printf("Task #%d | %s | Words: %d, Chars: %d, Vowels: %d\n",
-			t.ID, t.Status, t.Result.WordCount, t.Result.CharCount, t.Result.VowelCount)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := shutdown(shutdownCtx, server, manager); err != nil {
+		log.Println("Shutdown error:", err)
+		return
 	}
+	log.Println("Shutdown complete")
+}
+
+func shutdown(ctx context.Context, server *http.Server, manager *task.Manager) error {
+	manager.BeginShutdown()
+	serverErr := server.Shutdown(ctx)
+	if serverErr != nil {
+		_ = server.Close()
+	}
+	workerErr := manager.Shutdown(ctx)
+	return errors.Join(serverErr, workerErr)
 }

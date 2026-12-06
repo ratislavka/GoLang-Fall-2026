@@ -1,67 +1,122 @@
-# SIS Project - Checkpoint 2
+# SIS Project - Checkpoint 3
 
-## Overview
+An in-memory text analyzer that counts words, characters (excluding spaces, tabs and newlines), and English vowels. Checkpoint 3 adds an HTTP API, context cancellation, processing timeouts, and graceful shutdown to the Checkpoint 2 worker pool. No external dependencies or database are used.
 
-This is the same in-memory text analyzer from Checkpoint 1. Each task counts the words, characters (excluding spaces, tabs, and newlines), and vowels in its input text.
+## Run
 
-Checkpoint 2 adds concurrent processing with a worker pool. All tasks and results remain in memory; no database or HTTP server is used.
+Use Go 1.27 (the version in `go.mod`). From the project directory:
+
+```bash
+go build ./...
+go run .
+```
+
+The HTTP server listens on `http://localhost:8080`. Keep it running and use another terminal for the requests below.
+
+## HTTP API
+
+### POST /tasks
+
+Create and submit a text analysis task. The request does not wait for processing to finish.
+
+```bash
+curl -i -X POST http://localhost:8080/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Hello Go world"}'
+```
+
+Example response: `202 Accepted`
+
+```json
+{"id":1,"status":"Queued"}
+```
+
+The response reports the state at acceptance; by the time it arrives the worker may already have finished.
+
+### GET /tasks/{id}
+
+Retrieve the current state and result of a task. Replace `1` with the ID returned by POST.
+
+```bash
+curl -i http://localhost:8080/tasks/1
+```
+
+Example response: `200 OK`
+
+```json
+{"id":1,"status":"Completed","result":{"wordCount":3,"charCount":12,"vowelCount":4}}
+```
+
+If processing has not finished, the response contains the ID and status without a result. Failed tasks contain an `error` field instead of a result.
+
+### Errors
+
+| HTTP status | Meaning |
+|---|---|
+| 400 Bad Request | Empty input, malformed JSON, invalid ID, or request larger than 1 MiB |
+| 404 Not Found | Task does not exist |
+| 405 Method Not Allowed | Unsupported HTTP method for the route |
+| 408 Request Timeout | Request context canceled or deadline exceeded before acceptance |
+| 503 Service Unavailable | Queue is full or worker pool is stopping |
+
+Example error: `{"error":"task queue is full"}`. Retry a full-queue request later. Requests that fail before acceptance do not create a task. Data is stored in memory and is lost when the server exits.
+
+## How the worker pool works
+
+```text
+POST /tasks -> CreateAndSubmit -> bounded queue -> 2 workers -> task map
+GET /tasks/{id} -------------------------------------------> task map
+```
+
+- `Start(2, 3)` launches 2 reusable workers and a buffered channel with room for 3 waiting task IDs. There must be at least 2 workers and a positive queue capacity.
+- `CreateAndSubmit` validates input, assigns a unique ID and submits the task atomically. It returns immediately when the queue is full and does not store a rejected task.
+- `SubmitTask` remains available for existing tasks created with `CreateTask`. A rejected submission of an existing task leaves that task Pending, so it may be submitted again later.
+- Workers take IDs from the shared queue and call the existing text analyzer. A `sync.RWMutex` protects the map, IDs, task states and queue lifecycle. Workers release the lock during processing. The queue send and closure use the same lock, preventing sends to a closed channel.
+- `GetTask` returns a copy of the task under a read lock. Tasks can finish in any order.
+
+### Task lifecycle
+
+`Pending -> Queued -> Processing -> Completed` or `Failed`.
+
+Pending means created but not submitted. Queued means accepted. Processing means a worker is working on the task. Completed has a result; Failed has an error. Duplicate or invalid submissions are rejected. The original synchronous `ProcessTask` method is still supported before the worker pool is started (`Pending -> Processing -> Completed/Failed`).
+
+## Cancellation and timeouts
+
+The POST handler passes `r.Context()` into `CreateAndSubmit`. A canceled request is rejected if cancellation is observed before acceptance. Once accepted, a task belongs to the worker pool and no longer depends on the HTTP request context.
+
+Each processing operation uses `context.WithTimeout` with a 5-second deadline. `TextProcessor.ProcessContext` checks cancellation during analysis. If canceled or timed out, processing saves a Failed status and error instead of a successful result. The manager uses a separate background context shared by workers, not the request context.
+
+The optional `ContextProcessor` interface keeps older `Processor` implementations and tests compatible. Only context-aware processors can be interrupted cooperatively while inside their processing function; the actual application uses the context-aware text analyzer.
+
+## Graceful shutdown
+
+Press Ctrl+C (or send SIGTERM to the compiled program).
+
+1. `signal.NotifyContext` detects the signal.
+2. The application creates a 10-second shutdown deadline and calls `BeginShutdown` to stop submissions and close the queue safely.
+3. `server.Shutdown` stops accepting HTTP connections and waits for active requests; workers continue draining the queue at the same time.
+4. Each worker exits after the queue is empty. A `sync.WaitGroup` tracks worker completion, and a `done` channel signals that all workers have finished.
+5. `manager.Shutdown` waits for `done` or the deadline. Normal shutdown preserves all accepted results until exit. If the deadline expires, remaining processing is canceled, the HTTP server is forcibly closed if necessary, and the timeout is logged. Completion is not guaranteed after a shutdown timeout.
+
+The original blocking `Stop` remains available and is safe to call repeatedly.
 
 ## Files
 
-- `main.go`: demonstrates concurrent processing.
-- `task/task.go`: task data, input validation, and status transitions.
-- `task/processor.go`: unchanged text analyzer and `Processor` interface.
-- `task/manager.go`: in-memory storage, task submission, worker pool, and shutdown.
-- `task/task_test.go`: original Checkpoint 1 tests.
-- `task/concurrency_test.go`: Checkpoint 2 concurrency tests.
+- `main.go`: HTTP server startup, OS signals and shutdown coordination.
+- `api.go`: HTTP routes, JSON and response codes.
+- `task/manager.go`: task storage, worker pool, context deadlines and shutdown.
+- `task/processor.go`: original text analysis with cancellation checks.
+- `task/task.go`: task model, validation and status transitions.
+- `task/task_test.go`, `task/concurrency_test.go`: original Checkpoint 1 and 2 tests.
+- `api_test.go`, `task/context_test.go`: new Checkpoint 3 tests.
 
-## How It Works
-
-1. Call `NewManager(TextProcessor{})`.
-2. Call `Start(2, 3)` to start **2 workers** and a buffered channel queue with capacity **3**.
-3. `CreateTask(input)` validates input, assigns a unique ID, and saves a `Pending` task.
-4. `SubmitTask(id)` places the task ID into the queue and returns without waiting for processing.
-5. A worker takes the ID from the queue, runs the text analyzer, and saves the result.
-6. `GetTask(id)` retrieves a copy of the task, even while workers are running.
-7. `Stop()` stops accepting tasks, closes the queue, finishes all accepted tasks, and waits for the workers to exit. Calling `Stop()` again is safe.
-
-The number of workers and queue capacity are configurable using `Start(workerCount, queueCapacity)`. There must be at least 2 workers and a positive capacity. Workers are reused for multiple tasks; the system does **not** start a new goroutine for each task.
-
-**Full queue:** `SubmitTask` returns `task queue is full` immediately. The rejected task remains `Pending` and can be submitted again later if the pool is still running.
-
-**Invalid submissions:** Missing tasks, duplicate submissions, submissions before starting, and submissions after stopping return errors. Creation also stops after `Stop()`.
-
-## Task Lifecycle
-
-`Pending -> Queued -> Processing -> Completed`
-
-- `Pending`: created, not yet accepted by the queue.
-- `Queued`: accepted, waiting for a worker.
-- `Processing`: a worker is analyzing the input.
-- `Completed`: the result is stored.
-- `Failed`: the processor returned an error; the error message is stored in `Task.Error`.
-
-An unsuccessful queue submission leaves the task `Pending`. A task that is `Queued`, `Processing`, `Completed`, or `Failed` cannot be submitted again. For compatibility with Checkpoint 1, `ProcessTask(id)` still allows direct synchronous processing from `Pending` to `Processing` to `Completed` (or `Failed`) **before the worker pool is started**. Once workers are started, tasks must use `SubmitTask`.
-
-## Concurrency Safety
-
-- A `sync.RWMutex` protects the task map, task fields, unique IDs, and worker pool state.
-- Submission checks and queue sends use one lock so duplicate submissions are prevented and shutdown cannot close the channel while a task is being sent.
-- Workers release the lock before running the text analysis, allowing concurrent processing and task retrieval.
-- The **manager** owns and closes the queue exactly once; workers consume IDs until the closed queue is empty.
-- A `sync.WaitGroup` waits for every worker to finish. Already accepted tasks are drained during shutdown.
-- Tasks may finish in a different order from submission.
-
-## Run and Test
-
-Use **Go 1.27** as required by the course.
+## Automated tests
 
 ```bash
-go run .
 gofmt -l .
 go vet ./...
 go test ./...
 go test -race ./...
 ```
 
-`gofmt -l .` should print nothing. All other checks should succeed.
+`gofmt -l .` should print nothing. Tests cover the original functionality, HTTP requests and errors, concurrent requests, asynchronous processing, full queues, cancellation, processing timeouts, graceful shutdown and rejection after shutdown. Synchronization in concurrency tests uses channels and wait groups, not arbitrary sleeps.

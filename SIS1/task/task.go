@@ -14,9 +14,9 @@ const (
 )
 
 type Result struct {
-	WordCount  int
-	CharCount  int
-	VowelCount int
+	WordCount  int `json:"wordCount"`
+	CharCount  int `json:"charCount"`
+	VowelCount int `json:"vowelCount"`
 }
 
 type Task struct {

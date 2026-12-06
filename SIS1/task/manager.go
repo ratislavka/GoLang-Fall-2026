@@ -1,26 +1,42 @@
 package task
 
 import (
+	"context"
 	"errors"
 	"sync"
+	"time"
+)
+
+var (
+	ErrQueueFull   = errors.New("task queue is full")
+	ErrPoolStopped = errors.New("worker pool is not running")
 )
 
 type Manager struct {
-	mu        sync.RWMutex
-	tasks     map[int]Task
-	nextID    int
-	processor Processor
-	queue     chan int
-	workers   sync.WaitGroup
-	started   bool
-	stopped   bool
+	mu                sync.RWMutex
+	tasks             map[int]Task
+	nextID            int
+	processor         Processor
+	queue             chan int
+	workers           sync.WaitGroup
+	started           bool
+	stopped           bool
+	done              chan struct{}
+	ctx               context.Context
+	cancel            context.CancelFunc
+	processingTimeout time.Duration
 }
 
 func NewManager(p Processor) *Manager {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		tasks:     make(map[int]Task),
-		nextID:    1,
-		processor: p,
+		tasks:             make(map[int]Task),
+		nextID:            1,
+		processor:         p,
+		done:              make(chan struct{}),
+		ctx:               ctx,
+		cancel:            cancel,
+		processingTimeout: 5 * time.Second,
 	}
 }
 
@@ -73,6 +89,11 @@ func (m *Manager) Start(workerCount, queueCapacity int) error {
 	for i := 0; i < workerCount; i++ {
 		go m.worker()
 	}
+	go func() {
+		m.workers.Wait()
+		m.cancel()
+		close(m.done)
+	}()
 	return nil
 }
 
@@ -81,23 +102,49 @@ func (m *Manager) SubmitTask(id int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.started || m.stopped {
-		return errors.New("worker pool is not running")
+		return ErrPoolStopped
 	}
 	t, ok := m.tasks[id]
 	if !ok {
 		return errors.New("task not found")
 	}
+	return m.enqueue(&t)
+}
+
+// enqueue is shared by both submission methods. The caller holds m.mu.
+func (m *Manager) enqueue(t *Task) error {
 	if err := t.UpdateStatus(StatusQueued); err != nil {
 		return err
 	}
-
 	select {
-	case m.queue <- id:
-		m.tasks[id] = t
+	case m.queue <- t.ID:
+		m.tasks[t.ID] = *t
 		return nil
 	default:
-		return errors.New("task queue is full")
+		return ErrQueueFull
 	}
+}
+
+// CreateAndSubmit atomically accepts a new task or stores nothing on failure.
+func (m *Manager) CreateAndSubmit(ctx context.Context, input string) (Task, error) {
+	t := Task{Input: input, Status: StatusPending}
+	if err := t.Validate(); err != nil {
+		return Task{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Task{}, err
+	}
+	if !m.started || m.stopped {
+		return Task{}, ErrPoolStopped
+	}
+	t.ID = m.nextID
+	if err := m.enqueue(&t); err != nil {
+		return Task{}, err
+	}
+	m.nextID++
+	return t, nil
 }
 
 func (m *Manager) worker() {
@@ -107,18 +154,36 @@ func (m *Manager) worker() {
 	}
 }
 
-// Stop rejects new submissions, drains the queue, and waits for all workers.
-// It is safe to call more than once.
-func (m *Manager) Stop() {
+// BeginShutdown rejects submissions and lets workers drain the closed queue.
+func (m *Manager) BeginShutdown() {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if !m.stopped {
 		m.stopped = true
 		if m.started {
 			close(m.queue)
+		} else {
+			m.cancel()
+			close(m.done)
 		}
 	}
-	m.mu.Unlock()
-	m.workers.Wait()
+}
+
+// Shutdown waits for workers, or cancels processing if the deadline expires.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.BeginShutdown()
+	select {
+	case <-m.done:
+		return nil
+	case <-ctx.Done():
+		m.cancel()
+		return ctx.Err()
+	}
+}
+
+// Stop preserves the blocking shutdown from Checkpoint 2.
+func (m *Manager) Stop() {
+	_ = m.Shutdown(context.Background())
 }
 
 func (m *Manager) process(id int, requiredStatus string) (Task, error) {
@@ -144,7 +209,20 @@ func (m *Manager) process(id int, requiredStatus string) (Task, error) {
 	m.mu.Unlock()
 
 	// Do the actual work without holding the map lock.
-	result, err := m.processor.Process(t.Input)
+	ctx, cancel := context.WithTimeout(m.ctx, m.processingTimeout)
+	defer cancel()
+	var result Result
+	var err error
+	if err = ctx.Err(); err == nil {
+		if p, ok := m.processor.(ContextProcessor); ok {
+			result, err = p.ProcessContext(ctx, t.Input)
+		} else {
+			result, err = m.processor.Process(t.Input)
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

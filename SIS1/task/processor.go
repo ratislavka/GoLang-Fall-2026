@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"errors"
 	"strings"
 )
@@ -9,9 +10,21 @@ type Processor interface {
 	Process(input string) (Result, error)
 }
 
+// ContextProcessor is optional so existing processors still work.
+type ContextProcessor interface {
+	ProcessContext(ctx context.Context, input string) (Result, error)
+}
+
 type TextProcessor struct{}
 
 func (tp TextProcessor) Process(input string) (Result, error) {
+	return tp.ProcessContext(context.Background(), input)
+}
+
+func (tp TextProcessor) ProcessContext(ctx context.Context, input string) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	if strings.TrimSpace(input) == "" {
 		return Result{}, errors.New("cannot process empty text")
 	}
@@ -23,6 +36,10 @@ func (tp TextProcessor) Process(input string) (Result, error) {
 	// loop over lowercase runes so we dont have to check uppercase vowels separately
 	lower := strings.ToLower(input)
 	for _, r := range lower {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+
 		if r != ' ' && r != '\n' && r != '\t' {
 			charCount++
 		}
@@ -31,6 +48,9 @@ func (tp TextProcessor) Process(input string) (Result, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	return Result{
 		WordCount:  len(words),
 		CharCount:  charCount,
